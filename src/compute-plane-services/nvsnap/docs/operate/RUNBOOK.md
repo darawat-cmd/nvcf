@@ -12,6 +12,7 @@ records are in `nvsnap-system`.
 **Contents**
 
 - [Following one capture or restore](#following-one-capture-or-restore)
+- [Group restores that skip setup](#group-restores-that-skip-setup)
 - [NvsnapAgentMetricsMissing](#nvsnapagentmetricsmissing)
 - [NvsnapAgentDown](#nvsnapagentdown)
 - [NvsnapWebhookErrors](#nvsnapwebhookerrors)
@@ -20,8 +21,13 @@ records are in `nvsnap-system`.
 - [NvsnapRestoreNotRunRepeatedly](#nvsnaprestorenotrunrepeatedly)
 - [NvsnapTeardownKilled](#nvsnapteardownkilled)
 - [NvsnapCaptureFailed](#nvsnapcapturefailed)
+- [Leave-running capture failures](#leave-running-capture-failures)
 - [NvsnapInventoryStale](#nvsnapinventorystale)
 - [NvsnapCaptureStuckVerifying](#nvsnapcapturestuckverifying)
+- [Workloads whose NCCL uses RDMA (`webhook.gpushareIBV`)](#workloads-whose-nccl-uses-rdma-webhookgpushareibv)
+- [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
+  - [Record retirement](#record-retirement)
+- [Node model cache](#node-model-cache)
 <!-- /toc -->
 
 ## Following one capture or restore
@@ -83,6 +89,47 @@ Everything below takes `kubectl` alone.
 6. **Where the time went, across many.** The dashboard
    (`deploy/helm/nvsnap/files/grafana-dashboard-nvsnap-history.json`) has
    scale-up, restore phases, teardown and the cached captures per cluster.
+
+## Group restores that skip setup
+
+A group capture reads each member's dump for the mounts its processes
+use. When an emptyDir too large to copy into the checkpoint (typically the
+model download) is used by no member, the record lists it, and every placeholder of that group
+skips the init containers that fill only it.
+
+- **Did a capture decide to skip?** The leader agent logs
+  `CRIU group capture: no restored process uses these volumes`, with
+  `volumes=[...]`. When it decides not to, it logs
+  `CRIU group capture: its restores run all their setup` with a `reason`.
+  The record has the decision too:
+
+  ```bash
+  kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o jsonpath='{.data.unusedVolumes}'
+  ```
+
+- **Did a placeholder skip?** Its annotation `nvsnap.io/skipped-inits`
+  names the inits it skipped.
+- **A workload must keep its setup.** Annotate its pods
+  `nvsnap.io/keep-inits: "true"`. Its next placeholders keep the inits
+  that fill volumes the capture found unused. A placeholder still skips,
+  as before, the inits that write nothing a container reads and are not
+  native sidecars (a wait for a dependency, say).
+- **Why there is no setting.** A restored process keeps the files it had
+  open and the mappings it had, so it does not read the model again; only a
+  cold start does, and a failed restore's pod is replaced by a fresh one
+  that runs every init. The former `webhook.skipUnusedInits` value is gone,
+  and the agent ignores `--webhook-skip-unused-inits` for one release.
+- **A workload that reads its model files again after it starts** (one
+  that loads more files later, say) must keep its setup: annotate its pods
+  `nvsnap.io/keep-inits: "true"`.
+- **Pods with no recreating controller, and Jobs' pods,** never skip: a
+  failed restore of them would start cold in place, which needs the
+  setup's output.
+- **Known gap.** Verify checks that the pods stay Ready, not that they
+  serve. A workload that opens model files after the capture (none was
+  open or mapped when it was dumped) would pass verify and then fail
+  requests: annotate it `nvsnap.io/keep-inits: "true"`. Verify sending
+  inference would close this.
 
 ## NvsnapAgentMetricsMissing
 
@@ -186,7 +233,8 @@ until the driver recovers them (minutes).
 A capture `failed`, its pods never started under the GPU library
 (`gpushare-failed`), or it restored but its pods never served
 (`unverified`). The configuration's next deployment captures again, up to
-three times.
+three times; past them it starts cold until its record is retired, 7 days
+after its last use ([Record retirement](#record-retirement)).
 
 - The capture: `kubectl get events -A --field-selector reason=NvsnapCaptureFailed`,
   then [follow it](#following-one-capture-or-restore). The record's
@@ -201,7 +249,9 @@ three times.
 - The node's account: the failed capture's logs are kept on its node under
   `/var/lib/nvsnap/checkpoints/.failed-logs/<capture>/` (the newest 20),
   CRIU's and, when the GPU tool failed it, its whole output
-  (`nvsnap-gpu-suspend-suspend.log`):
+  (`nvsnap-gpu-suspend-<command>.log`, up to 4 MiB; the error carries only
+  its last 8 lines and ends with
+  `(the tool's whole output is kept on the node in <path>)`):
   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`.
 - `gpushare-failed`: the record's `gpushareFailure` has the container's
   last termination (reason, exit code, its termination message) and, for a
@@ -213,9 +263,74 @@ three times.
   log only, never on the record: search the agent's log for "the end of
   the failed run's log" and the pod's name.
 - Captures that failed for the workload's own doing (`reason`
-  `workload_exited`: it ended during the capture; `no_gpu_process`: it had
-  nothing on the GPU) do not fire this alert; they are on the dashboard's
-  "Capture outcomes".
+  `workload_exited`: it ended during the capture, including when the GPU
+  tool ended with it, see
+  [Leave-running capture failures](#leave-running-capture-failures);
+  `no_gpu_process`: it had
+  nothing on the GPU; `modelexpress_version`: it runs a ModelExpress older
+  than 0.7, so it serves uncaptured until its owner updates ModelExpress)
+  do not fire this alert; they are on the dashboard's "Capture outcomes".
+
+## Leave-running capture failures
+
+A capture asked to leave its workload running (`leaveRunning`, as
+`POST /v1/gpushare/group-checkpoint` takes it) suspends the workload's GPU
+work, dumps it, and resumes it. It is a success only once the workload is
+seen running again. These failures are counted as failed captures, and
+none of them deletes a pod. Pods are deleted only when a member was left
+suspended or locked, as before.
+
+- `the kernel reported a GPU fault during the capture` (reason `gpu_xid`):
+  between the suspend and the end of the resume, the node's kernel logged
+  Xid 137 (an NVLink access the GPU refused, "PRIV Error") on one of the
+  workload's GPUs. A workload resumed after one has hung: its GPUs show
+  100 % utilization, it completes no request, and the engine's own timeout
+  (300 s in vLLM) kills it later. The lines are kept in the failed
+  capture's logs as `kernel-gpu-faults.log`. The agent reads `/dev/kmsg`
+  from the start of the capture (`internal/agent/kmsg.go`). It reads at
+  most 1 MiB, for at most 2 s. If it cannot open `/dev/kmsg` (an agent that
+  is not privileged), it logs `cannot read the node's kernel log` and the
+  check is off. Recover the workload by deleting its pods. Do not capture
+  it in place again until the cause is fixed.
+- `the workload stopped making progress after resume` (reason
+  `resume_stalled`), one of:
+  - On a member's node: a GPU process the capture suspended had ended once
+    the resume was done (`GPU process(es) … ended after their resume`).
+  - On the group's driver, after the holds end: a member's pod was not
+    Ready again within 60 s, a container restarted or ended, or the pod
+    was replaced or deleted within the next 10 s
+    (`internal/agent/resume_guard.go`, `postResumeWatch`).
+  - On a member's node, in a group captured in place: its GPU launch
+    gates were opened before every node of the instance had resumed
+    (`GPU launches let through before every node resumed`). The driver
+    answered `abort`, because a member's resume failed or a member did not
+    report resumed within 2 minutes of the first. Or no verdict came within
+    3 minutes. Or the stop after the suspend failed, so the resume went
+    through the holder and opened at once. Or the pod runs an older
+    `libnvsnap_gpushare` without `resume hold lease`, so it opened at its
+    own resume: then every in-place group capture of it fails as
+    `resume_stalled`. Restart the pod onto the new library; retrying does
+    not help. A library that could not take the tool's lease ("no lease"
+    in the tool's output, with the reason) also opened at its resume. The group's error names the members that did not report
+    (`the GPU launch gates were opened before every node resumed: …`). The
+    workload runs, but it may hang on memory that another node had not
+    bound yet. Check for the Xid above on this node, and look at the named
+    member's own error.
+  The limit: neither check sees the GPU work itself. A workload whose
+  GPU work hangs while its processes run and its readiness probe passes
+  still passes these checks. A hang seen so far came with the Xid above.
+- `the workload exited during the capture` (reason `workload_exited`): the
+  workload's process ended while the capture ran. The GPU tool runs in
+  the workload's pid namespace, so when the workload's init exits the
+  kernel kills the tool too (`signal: killed`). Or the tool sees the
+  workload's processes stop answering (`err no reply`,
+  `Connection reset by peer`) and exits a moment before. The agent waits
+  up to 5 s for the init to end, then says the workload exited. It does
+  not say the tool failed or that the workload could not be resumed. When
+  the capture had suspended the workload, the text adds
+  `the instance is replaced`, and its pods are deleted as before. Look at
+  the workload's own log for why it exited. In the case above, it was the
+  engine's timeout after a hang from an earlier cycle.
 
 ## NvsnapInventoryStale
 
@@ -240,3 +355,159 @@ for 6 minutes; until then only its own namespace restores from it.
 - Its namespace's pods: deleted and restored again and again within 6
   minutes (a test that cycles its instance) never verify it. Otherwise
   [follow its last restore](#following-one-capture-or-restore).
+
+## Workloads whose NCCL uses RDMA (`webhook.gpushareIBV`)
+
+NCCL over InfiniBand or RoCE holds the node's RDMA devices, which a
+checkpoint cannot save. Without help, the capture preflight refuses such a
+pod (its finding: "holds RDMA devices … a checkpoint cannot save RDMA
+state"), and the configuration starts cold every time.
+
+- On: set `webhook.gpushareIBV: true`. Pods admitted after the rollout get
+  `NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so` in each GPU container that
+  gets the gpushare library (not annotated `nvsnap.io/gpushare: "false"`),
+  unless the container sets `NCCL_IBVERBS_LIB` in `env`, has an `envFrom`
+  that could set it (only the annotation `nvsnap.io/gpushare-ibv: "true"`
+  overrides that), or mounts something other than the node bundle at
+  `/nvsnap`. `gpusharePatches` in `internal/webhook/gpushare.go` applies
+  these rules. Pods already running keep NCCL's own library until they
+  are recreated. The workload keeps its transport: NCCL still runs over
+  RDMA, and the library releases and re-creates NCCL's RDMA state around
+  the capture (docs/design/GPUSHARE.md, "NCCL over InfiniBand or RoCE").
+- Check a pod: `kubectl exec <pod> -c <container> -- printenv NCCL_IBVERBS_LIB`
+  shows what was asked for. NCCL logs
+  `NCCL_IBVERBS_LIB set by environment to /nvsnap/libnvsnap_ibv.so` (with
+  `NCCL_DEBUG=INFO`) before it tries to load the library, so that line
+  does not prove the load. To check the load, list the NCCL processes that
+  have it mapped:
+  `kubectl exec <pod> -c <container> -- sh -c 'grep -l libnvsnap_ibv.so /proc/[0-9]*/maps'`
+  (the shell in the container expands the glob: unquoted, the local shell
+  would expand it to the local machine's processes).
+  The capture preflight then reports those processes' RDMA devices as a
+  warning ("… through libnvsnap_ibv.so"), not a block.
+- One workload out: annotate its pods `nvsnap.io/gpushare-ibv: "false"`, or
+  set `NCCL_IBVERBS_LIB` in the pod; NCCL keeps its own library and the
+  capture is refused as before.
+- Not covered: RDMA held by anything other than NCCL in the pod (UCX, NIXL,
+  ModelExpress transfers) and not released by `mx-pause` or `nixl-pause`.
+  A process that holds such RDMA and does not map the library is blocked
+  by the preflight, and nothing stops. In a process that maps the library,
+  `quiesce` refuses it ("RDMA device file(s) open, … outside NCCL's verbs
+  library"), before anything stops, and the workload runs on uncaptured.
+  RDMA that only shows up after the instance stopped fails the dump; a
+  capture that fails after the instance stopped replaces it cold.
+- Off: set it back to `false`; pods recreated after that use NCCL's own
+  library. Pods whose template sets `nvsnap.io/gpushare-ibv: "true"` still
+  get the bundled library: remove the annotation, or set it to `"false"`,
+  before recreating them.
+
+## Checkpoint disk (`agent.captureDiskKeepPercent`)
+
+A capture writes its pods' memory to the node's checkpoint directory, about 570 GB per rank of a large model. When that directory shares the kubelet's image filesystem, filling it past the kubelet's eviction threshold makes the kubelet evict every pod on the node, nvsnap's agent included. Evicting pods frees nothing, so the node stays in that state.
+
+What the agent does:
+
+- **Before a capture, before any member suspends:** on each member's node, the preflight estimates everything the capture writes there:
+  - anonymous memory, memfds and the deleted files the dump saves
+  - tmpfs contents
+  - the GPU memory the processes use
+  - the rootfs diff archive and replay-mount archives
+
+  The capture is skipped (finding `disk`) when:
+  - a member's dump would leave less than `agent.captureDiskKeepPercent` (default 20) of the filesystem free;
+  - the members on one node would do so together;
+  - any part can't be measured (GPU memory unreadable, for example);
+  - a member's host checks did not run, or its node sent no disk check (its agent has the check off or predates it).
+
+  The check itself keeps no state, and the on-demand preflight report (`GET /v1/capture-preflight/<namespace>/<pod>`,
+  or the per-member `GET /v1/capture-preflight/pod/<namespace>/<pod>`) changes nothing. Only a capture's own
+  preflight, which asks each member's node with `capture=1`, makes a refused member's node note the free space the
+  capture needed; a later sweep may retire records for it ([Record retirement](#record-retirement)).
+- **While the filesystem has less than the setting plus 10 points free:** the reaper retires checkpoints no record names after 15 minutes instead of 3 hours. Checkpoints of a capture still running are kept.
+- **Records abandoned during verification** (their namespace is gone) no longer keep their checkpoints.
+- **Records unused for a week, and least recently used ones on a node a capture found short,** are retired (see
+  [Record retirement](#record-retirement)), and the reaper reclaims their checkpoints.
+- **A retired instance capture's catalog row** is deleted through nvsnap-server, from a tombstone in `<checkpoint dir>/.catalog-pending/`:
+  - It is retried after each sweep's local cleanup, least recently tried first, within 2 minutes per sweep, for up to 7 days.
+  - A lone capture's row is left alone: nvsnap-server deletes by hash, and a lone capture shares its hash with later captures of its configuration.
+  - An agent refuses (409) to delete a copy that a pod on its node restores from.
+
+Not covered: two instances captured on one node at the same time, and other writers (peer fetches, L2 pulls) between the preflight and the dump.
+
+Checks:
+
+- How full the filesystem is, from the agent: `kubectl -n nvsnap-system exec <agent> -c agent -- nsenter -t 1 -m -- df -h /var/lib/containers`.
+- What a capture would write, without capturing: the `disk` findings of `GET /v1/capture-preflight/<namespace>/<rank 0 pod>` on any agent.
+- Checkpoints still named by a `complete` record stay until that record is retired (below) or deleted by hand. To free them at once, delete the record; the reaper then removes its checkpoints on every node, their L2 copies and catalog rows.
+
+### Record retirement
+
+The agents retire group records on their node sweep (every 10 minutes); the reaper then reclaims what those records
+named. Each retirement logs `record retirement: retired the record` with `record`, `reason` and `lastUse`, and counts
+`nvsnap_records_retired_total{reason}`.
+
+- **`idle`:** a configuration whose records are all in a final state (`complete`, `failed`, `restore-failed`,
+  `gpushare-failed`, or `verifying` with `abandonedAt`) and that has had no capture, verification or restore for 7
+  days. It starts cold once if it comes back, and is captured again with its attempts counted afresh.
+- **`disk`:** when a capture's own preflight finds a node's checkpoint disk too small for a member, that node notes
+  the free space the capture needed: the kept-free reserve plus the member's whole estimate
+  (`<checkpoint dir>/.disk-wanted`, acted on for an hour, until that much is free). Each sweep counts what is free and
+  what the reaper is about to remove (records the idle pass or an earlier sweep retired), then retires the
+  configurations with complete captures on that node, least recently used first, until their checkpoints there cover
+  the rest; the reaper removes them in the same sweep. The refused capture is not retried: its instance serves cold, and the next
+  capture of a configuration on that node has the room. A low filesystem alone retires nothing.
+- **Never retired:** a record being captured or verified; one whose age nothing tells; for `disk`, one used within
+  the last hour or one a pod on the node restores from. A configuration's identity pool is retired whole, highest
+  slot first, so the slots it keeps have no gap.
+- **A delete names the record's resourceVersion:** a record a restore or capture updated since the sweep read it is
+  kept. A restore admitted from a retired record still runs; its checkpoint is in use on its node.
+- **Still short after a `disk` sweep:** the agent logs `record retirement: the checkpoint disk is still short` with
+  `needed` and `freed`. Every remaining capture on the node is in use or was used within the hour; free space by
+  other means or wait.
+
+## Node model cache
+
+Not an alert. The cache ([node-model-cache.md](../design/node-model-cache.md)) seeds cold pods' model downloads from
+a copy on the node.
+
+- **Is it working?** `sum by (result) (increase(nvsnap_model_cache_inits_total[1h]))`: `seeded` against
+  `downloaded`. A wrapped init logs `nvsnap: model cache: seeded <bytes> ...` or `... downloading`. The agent logs
+  `model cache: harvested`, `fetched from peer` and `evicted` with the key.
+- **Which nodes have a model?** `kubectl -n nvsnap-system get cm -l app.kubernetes.io/component=model-cache -o yaml`:
+  one ConfigMap per key, one entry per node. `nvsnap-system` is the default; the ConfigMaps are in the agent's
+  `--rootfs-cm-namespace`, so use that namespace if it is set.
+- **A pod seeded a bad model.** Every copy is checked against its manifest, so a bad tree was bad when it was
+  downloaded, and every node that has the key may serve it to its peers. Remove it everywhere, and keep it from being
+  kept again:
+  1. Turn the cache off (below), so no init waits on a fetch and no download is kept while you clean up.
+  2. Turning it off does not change pods already admitted: their init still mounts the cache and can seed from the
+     bad copy. List them with `kubectl get pods -A -l nvsnap.io/model-cache-key=<key>`, and scale their workloads
+     to zero (or delete those pods and keep them from being replaced) until step 5.
+  3. Delete `<root>/<key>` on every node of the cluster that could hold it, not only the nodes listed in
+     `nvsnap-model-cache-<key>`: a node can keep a copy whose registration failed. For example, for each node,
+     `kubectl debug node/<node> -it --image=busybox -- rm -rf /host<root>/<key>`. A node you cannot reach now
+     (cordoned, down) must be cleaned before it runs pods again, or before the cache is turned back on. Then delete
+     the ConfigMap.
+  4. Fix what made the download bad (the model version, the init's inputs) before turning the cache back on. A
+     download with the same inputs has the same key, and the first cold start after that keeps a copy of it again.
+  5. Only then turn the cache back on and scale the workloads back up.
+- **Turn it off.** Set `agent.nodeModelCache.enabled=false` and upgrade. New pods are admitted unwrapped. The files
+  under `root` stay until removed by hand.
+
+**Single flight** (`agent.nodeModelCache.singleFlight`, [model-cache-single-flight.md](../design/model-cache-single-flight.md)):
+one pod per model downloads, and the others stream its download.
+
+- **Who downloads?** `kubectl -n nvsnap-system get lease -l app.kubernetes.io/component=model-cache`: one Lease
+  `nvsnap-model-dl-<key>` per model being downloaded. Its holder is `<node>/<pod uid>`. Its `nvsnap.io/feeds`
+  annotation says which pod streams from which.
+- **What was a pod told?** On its node, `<root>/<key>/.plan-<pod uid>` holds `download` or `wait`. The init logs
+  `this pod downloads; other nodes copy from it` or `another node downloads this model; the agent copies it here`,
+  then `copied from another node in ...`. The agent logs `single flight:` lines with the key.
+- **A pod waits too long.** It waits while the agent's `<root>/<key>/.streaming-<pod uid>` heartbeat is fresh. The agent
+  stops it after 5 minutes without progress at the source, and the pod then downloads. Deleting the downloading
+  pod moves the download to a waiting pod within about 30 seconds.
+- **Is it on?** With it on, the agent mounts the kubelet pods directory read-write (`kubeletPodsDir`) to write
+  waiting pods' volumes. If it cannot write there, it logs `single flight needs a writable kubelet pods directory; it
+  is off` and admission adds no plans.
+- **Turn it off.** Set `agent.nodeModelCache.singleFlight=false` and upgrade. New pods are admitted without plans,
+  and each downloads or seeds as without single flight. Leases left by a running download expire on their own.
